@@ -1,63 +1,137 @@
-# This is a basic workflow to help you get started with Actions
+name: Release
 
-name: CI
+# A release is started by hand from the Actions tab (workflow_dispatch), never by a pushed
+# tag or a merge, so nothing is ever published as a side effect. Pick how to bump; "prepare"
+# reads the last release tag, computes the next version, checks that CHANGELOG.md has a
+# '### vX.Y.Z' section for it, runs the tests and builds the zip WITHOUT publishing it. The
+# version, the release notes and the file list are in the run summary and the zip is a
+# downloadable artifact: review all of it. "publish" then waits on the `release`
+# environment's approval gate (Settings > Environments > release > required reviewers),
+# builds again from the same commit and creates the tag and the GitHub release.
 
-# Controls when the workflow will run
 on:
-  push:
-    branches: ["main"] 
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to bump (ignored if 'version' is set)
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Explicit version, e.g. 2.0.0 (overrides bump)
+        required: false
+      prerelease:
+        description: Prerelease? (appends -beta.<run> to an auto-bumped version)
+        type: boolean
+        default: false
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+# Least-privilege default; the publish job widens this for the tag and the GitHub release.
+permissions:
+  contents: read
+
+# One release at a time.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
-    runs-on: windows-latest
+  test:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
+  prepare:
+    name: Prepare
+    needs: test
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      notes_version: ${{ steps.plan.outputs.notes_version }}
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-      - name: Create Version
-        id: create_version
-        shell: pwsh
-        run: .\.scripts\createVersion.ps1
 
-      # Runs a single command using the runners shell
-      - name: Create Release Package
-        env:
-          VERSION: ${{ steps.create_version.outputs.newversion }}
+      - name: Compute version
+        id: plan
         shell: pwsh
-        run: .\.scripts\createRelease.ps1 -version "${{ steps.create_version.outputs.newversion }}" -outputFolder .\release
-      - name: Get-Changes
-        id: get_changes
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXPLICIT: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $plan = ./.scripts/createVersion.ps1 -Bump $env:BUMP -Version $env:EXPLICIT -Prerelease:($env:PRERELEASE -eq 'true')
+          $plan | Format-List
+          @(
+            '## Release plan'
+            "- **Version:** ``$($plan.Version)`` (prerelease: $($plan.Prerelease.ToString().ToLowerInvariant()))"
+            "- **Tag:** ``$($plan.Tag)``, created on publish at ``$($env:GITHUB_SHA.Substring(0, 7))``"
+            "- **Last release:** ``v$($plan.LatestRelease)``"
+            ''
+            'The GitHub release waits on the `release` environment: approve it to publish.'
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      # Shows exactly what will be the GitHub release body, so it can be read before approving.
+      - name: Release notes preview
         shell: pwsh
-        run: .\.scripts\parseChanges.ps1 -version "v${{ steps.create_version.outputs.newversion }}" -changelogFile .\CHANGELOG.md
-      - name: Create Release and Tag
-        id: create_release
-        uses: actions/create-release@latest
-        env:
-            GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # This token is provided by Actions, you do not need to create your own token
+        run: |
+          ./.scripts/parseChanges.ps1 -Version '${{ steps.plan.outputs.notes_version }}' -OutputFile ./release/notes.md
+          @('', '## Release notes (the GitHub release body)', '') | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          Get-Content -LiteralPath ./release/notes.md | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Build the package (no upload)
+        shell: pwsh
+        run: |
+          $zip = ./.scripts/createRelease.ps1 -Version '${{ steps.plan.outputs.version }}' -OutputFolder ./release
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try { $entries = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) } finally { $archive.Dispose() }
+          @('', "## Package: $(Split-Path -Leaf $zip)", '', '```') + $entries + @('```', '', "Download the package from this run's artifacts to review it, then approve the publish job.") |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Package for review
+        uses: actions/upload-artifact@v7
         with:
-          tag_name: v${{ steps.create_version.outputs.newversion  }}
-          release_name: Release v${{ steps.create_version.outputs.newversion  }}
-          body: |
-            # Release of v${{ steps.create_version.outputs.newversion  }} 
-            ## Changes
-            ${{ fromJSON(steps.get_changes.outputs.changes) }}
-          draft: false
-          prerelease: false   
-      
-      - name: Upload Release Asset
-        id: upload-release-asset 
-        uses: actions/upload-release-asset@latest
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: package
+          path: release/*.zip
+
+  publish:
+    name: Publish
+    needs: prepare
+    runs-on: windows-latest
+    environment: release   # approval gate: required reviewers in Settings > Environments > release
+    permissions:
+      contents: write      # the tag and the GitHub release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      NOTES_VERSION: ${{ needs.prepare.outputs.notes_version }}
+    steps:
+      - uses: actions/checkout@v7
         with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps 
-          asset_path: ./release/SWBF1ClassicServerLauncher_${{ steps.create_version.outputs.newversion  }}.zip
-          asset_name: SWBF1ClassicServerLauncher_${{ steps.create_version.outputs.newversion  }}.zip
-          asset_content_type: application/zip
+          fetch-depth: 0
+          fetch-tags: true
+
+      # Same commit and same scripts as in "prepare": the result equals the reviewed package.
+      - name: Build the package
+        id: package
+        shell: pwsh
+        run: ./.scripts/createRelease.ps1 -Version $env:VERSION -OutputFolder ./release
+
+      - name: Release notes
+        shell: pwsh
+        run: ./.scripts/parseChanges.ps1 -Version $env:NOTES_VERSION -OutputFile ./release/notes.md
+
+      - name: Tag and GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          $arguments = @($env:TAG, $env:ZIP, '--target', $env:GITHUB_SHA, '--title', "Release $env:TAG", '--notes-file', './release/notes.md')
+          if ($env:PRERELEASE -eq 'true') { $arguments += '--prerelease' }
+          gh release create @arguments
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }

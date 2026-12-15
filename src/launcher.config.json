@@ -1,9 +1,7 @@
 {
-    "steamFolder": "C:\\Gaming\\Steam",
+    "steamFolder": "C:\\Program Files (x86)\\Steam",
     "additionalMapTranslations": {
-        "classic": {
-            "test1": "test1 map" 
-        },
+        "classic": {},
         "classicCollection": {}
     },
     "gameConfigs": {
@@ -20,22 +18,29 @@
         }
     },
     "launchOptions": {
-        "recoverAfterSeconds": 5,
         "game": "classic",
+        "recoverAfterSeconds": 5,
+        "maxRecoverDelaySeconds": 300,
+        "startupTimeoutSeconds": 180,
+        "stopTimeoutSeconds": 30,
+        "checkIntervalSeconds": 30,
+        "configCheckIntervalSeconds": 60,
+        "notifyRecoveryFailedAfterAttempts": 3,
         "discord": {
             "enabled": false,
-             "webookUrl": "https://discord.com/api/webhooks/1234567890/<token>",
+            "webhookUrl": "https://discord.com/api/webhooks/1234567890/<token>",
             "announcements": {
                 "serverCrash": true,
                 "serverRestart": true,
                 "configChange": true
             },
             "textTemplates": {
-                "serverCrash": "Server  `{serverName}` crashed will recover it in {recoverSeconds} seconds.",
+                "serverCrash": "Server `{serverName}` crashed. Recovering it in {recoverSeconds} seconds.",
                 "serverRecovered": "Server `{serverName}` recovered from crash.",
-                "serverRestart": "Server `{serverName}`  will restart in exact {minutesTillRestart} Minutes (@{restartTime} {timeZone})!",
+                "serverRecoveryFailed": "Server `{serverName}` could not be recovered after {attempts} attempts. The launcher keeps trying.",
+                "serverRestart": "Server `{serverName}` will restart in {minutesTillRestart} minutes (@{restartTime} {timeZone})!",
                 "serverRestartingNow": "Server `{serverName}` will restart **now**. Please be patient as the server can be unavailable for a few minutes!",
-                "configChange": "Server `{serverName}` config has been changed: \r\n\r\n{changes} \r\nChanges apply at next restart."
+                "configChange": "Server `{serverName}` config has been changed:\n\n{changes}\nChanges apply at next restart."
             },
             "changeDetection": {
                 "maps": true,
@@ -44,8 +49,13 @@
         },
         "autoRestart": {
             "enabled": true,
-            "restartTime": "15:52",
-            "timeZone": "CET"
+            "restartTime": "06:00",
+            "timeZone": "CET",
+            "announceMinutesBefore": [60, 30, 15, 10, 5, 1]
         }
+    },
+    "logging": {
+        "directory": "logs",
+        "retentionDays": 14
     }
 }

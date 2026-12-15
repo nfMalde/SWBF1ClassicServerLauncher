@@ -1,561 +1,378 @@
-# Change detections (dont change)
-function Load-SvrArguments {
-    $filePath = Join-Path -Path (Get-Location) -ChildPath "server.config"
-    if (Test-Path -Path $filePath) {
-        $content = Get-Content -Path $filePath
-        return $content.Trim()
-    }
-    else {
-        Write-Host "File $filePath does not exist."
-        return $null
-    }
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Starts and supervises a SWBF Classic (2004) / Classic Collection dedicated server.
+
+.DESCRIPTION
+    - Starts the dedicated server through Steam (or adopts an already running one).
+    - Recovers the server after a crash, with back-off if the start keeps failing.
+    - Restarts the server daily at a fixed time and announces it on Discord.
+    - Detects changes in server.config / maps.config and announces them on Discord.
+      Changes are applied at the next restart or crash recovery.
+
+    The launcher is safe to run unattended (scheduled task / service): it only uses paths
+    relative to its own directory, writes rotated log files, never stops on transient
+    errors and refuses to run twice for the same installation.
+
+.PARAMETER ConfigDirectory
+    Directory containing launcher.config.json, server.config and maps.config.
+    Defaults to the directory of this script.
+
+.PARAMETER LogDirectory
+    Overrides logging.directory from launcher.config.json.
+
+.EXAMPLE
+    .\launcher.ps1
+
+.EXAMPLE
+    pwsh -NoProfile -File C:\SWBF\launcher\launcher.ps1 -Verbose
+#>
+[CmdletBinding()]
+param(
+    [string]$ConfigDirectory,
+
+    [string]$LogDirectory
+)
+
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'SWBFLauncher.psm1') -Force
+
+# Windows PowerShell 5.1 does not provide $PSScriptRoot in parameter defaults.
+if ([string]::IsNullOrWhiteSpace($ConfigDirectory)) { $ConfigDirectory = $PSScriptRoot }
+
+$ConfigDirectory = (Resolve-Path -LiteralPath $ConfigDirectory).ProviderPath
+$script:Paths = [pscustomobject]@{
+    LauncherConfig = Join-Path -Path $ConfigDirectory -ChildPath 'launcher.config.json'
+    ServerConfig   = Join-Path -Path $ConfigDirectory -ChildPath 'server.config'
+    MapsConfig     = Join-Path -Path $ConfigDirectory -ChildPath 'maps.config'
 }
 
-function Load-Maps {
-    $filePath = Join-Path -Path (Get-Location) -ChildPath "maps.config"
-    if (Test-Path -Path $filePath) {
-        $content = Get-Content -Path $filePath
-        return $content.Trim()
-    }
-    else {
-        Write-Host "File $filePath does not exist."
-        return $null
-    }
+#region Helpers
+
+function Resolve-LogDirectory {
+    param([string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return $null }
+    if ([System.IO.Path]::IsPathRooted($Directory)) { return $Directory }
+    return Join-Path -Path $ConfigDirectory -ChildPath $Directory
 }
 
-function Get-Servername($arguments) {
-    return $arguments | Select-String -Pattern '/gamename (\S+)' | ForEach-Object { $_.Matches.Groups[1].Value }
-}
-
-
-$configPath = Join-Path -Path (Get-Location) -ChildPath "launcher.config.json";
-$configFile =  Get-Content -Path $configPath | ConvertFrom-Json
-
-function SendConfigToHost($obj, $prefix = "") {
-    foreach ($property in $obj.PSObject.Properties) {
-        $key = $prefix + $property.Name
-        $value = $property.Value
-
-        if ($value -is [System.Management.Automation.PSCustomObject]) {
-            SendConfigToHost $value "$key."
-        }
-        else {
-            Write-Host "$key = $value"
-        }
-    }
-}
-
-function Get-PropertyValue {
-    [CmdletBinding()]
+function Send-LauncherNotification {
+    # Formats a text template and posts it to Discord if Discord and the matching announcement are enabled.
     param(
-        [Parameter(Mandatory = $true)]
-        [PSObject]$Object,
-        
-        [Parameter(Mandatory = $true)]
-        [string]$PropertyName
+        [Parameter(Mandatory)][string]$Template,
+        [hashtable]$Value = @{}
     )
 
-    # Check if the property exists in the object
-    if ($Object.PSObject.Properties.Match($PropertyName)) {
-        # Get the value of the specified property
-        return $Object.$PropertyName
-    } else {
-        Write-Host "Property '$PropertyName' does not exist in the object."
-        return $null
+    $message = Format-MessageTemplate -Template ([string]$script:Settings.Templates[$Template]) -Value $Value
+    if (-not $script:Settings.DiscordEnabled) {
+        Write-LauncherLog -Level Debug "Discord disabled - not sent ($Template): $message"
+        return
     }
-}
-function Get-GameConfig($game) {
-   $gameConfigEntry = $configFile.gameConfigs.PSObject.Properties | Where-Object { $_.Name -eq "$($game)" } 
-    
-   return $gameConfigEntry[0].Value
+    if (-not $script:Settings.Announcements[$Template]) {
+        Write-LauncherLog -Level Debug "Announcement for '$Template' disabled - not sent: $message"
+        return
+    }
+    Write-LauncherLog "Sending Discord message ($Template)."
+    [void](Send-DiscordWebhook -Uri $script:Settings.WebhookUrl -Content $message)
 }
 
-Write-Host "Loaded following launcher configuration:`n"
-SendConfigToHost $configFile
-Write-Host "****************************************`n"
-function Send-DiscordMessage($message) {
-    Write-Host "Sending message to Discord: >$($message)<..."
-    if ($configFile.launchOptions.discord.enabled -eq $false) {
-        Write-Host "Discord notifications are disabled. Skipping message."
+function Read-ServerConfiguration {
+    # Reads server.config and maps.config. Throws if one of them is missing or invalid.
+    $arguments = Read-LauncherTextFile -Path $script:Paths.ServerConfig
+    if (-not $arguments) { throw "'$($script:Paths.ServerConfig)' is empty." }
+    $maps = Read-LauncherTextFile -Path $script:Paths.MapsConfig
+    $entries = @(ConvertFrom-MapRotationString -MapRotation $maps)
+    return [pscustomobject]@{
+        Arguments   = $arguments
+        MapRotation = $maps
+        MapEntries  = $entries
+        ServerName  = Get-ServerNameFromArgument $arguments
+    }
+}
+
+function Sync-PendingConfiguration {
+    # Picks up changes of server.config / maps.config; they are used at the next (re)start.
+    try {
+        $next = Read-ServerConfiguration
+        $script:LastConfigError = $null
+    }
+    catch {
+        $message = $_.Exception.Message
+        if ($message -ne $script:LastConfigError) {
+            Write-LauncherLog -Level Warning "Ignoring changed server configuration: $message The last valid configuration stays active."
+            $script:LastConfigError = $message
+        }
         return
     }
 
-    $hookUri = "$($configFile.launchOptions.discord.webookUrl)"
-
-    $params = @{"content" = $message; }
-        
-    Invoke-WebRequest -Uri $hookUri -Method POST -Body $params
-}
-
-$textTemplates = @{
-    "serverCrash"         = "Server {serverName}` crashed will recover it in {recoverSeconds} seconds."
-    "serverRecovered"     = "Server {serverName}` recovered from crash."
-    "serverRestart"       = "Server {serverName}` will restart in exact {minutesTillRestart} Minutes (@{restartTime} {timeZone})!"
-    "configChange"        = "Server {serverName}` config has been changed: `r`n`r`n{changes}`r`nChanges apply at next restart."
-    "serverRestartingNow" = "Server {serverName}` is restarting now."
-}
-
-if ($configFile.launchOptions.discord.textTemplates) {
-    foreach ($key in $configFile.launchOptions.discord.textTemplates.PSObject.Properties) {
-        $textTemplates[$key.Name] = $key.Value
-        Write-Host "Setting text template for $($key.Name) to $($key.Value)"
+    $pending = $script:Pending
+    if ($next.Arguments -ceq $pending.Arguments -and $next.MapRotation -ceq $pending.MapRotation) {
+        Write-LauncherLog -Level Debug 'Server configuration unchanged.'
+        return
     }
-    
-}
- 
 
-$skipArguments = @('adminpw', 'win', 'norender')
-$serverName = ""
-$serverExe = Join-Path -Path $configFile.steamFolder  -ChildPath "steam.exe"
-Write-Host "Steam Exe: $($serverExe)"
+    $sections = New-Object -TypeName System.Collections.Generic.List[string]
+    if ($script:Settings.DetectArgumentChanges) {
+        $argumentChanges = @(Compare-ServerArgument -ReferenceArguments $pending.Arguments -DifferenceArguments $next.Arguments -ExcludeArgument $script:Settings.ExcludedArguments)
+        $text = Format-ArgumentChangeLog -Change $argumentChanges -Translation $script:Settings.ArgumentTranslations
+        if ($text) { $sections.Add($text) }
+    }
+    if ($script:Settings.DetectMapChanges) {
+        $mapChanges = @(Compare-MapRotation -ReferenceRotation $pending.MapEntries -DifferenceRotation $next.MapEntries)
+        $text = Format-MapChangeLog -Change $mapChanges -MapName $script:Settings.MapNames
+        if ($text) { $sections.Add($text) }
+    }
 
-$gameConfig = Get-GameConfig -game $configFile.launchOptions.game
-
-$appID = ""
-$gameFolderSuffix = $gameConfig.gameFolderSuffix
-
-$executable = $gameConfig.executable
-$appID = $gameConfig.appID
-Write-Host "App ID: $appID"
-Write-Host "Executable: $executable"
-Write-Host "Game Folder Suffix: $gameFolderSuffix"
-
-$gameFolderSuffix = $gameFolderSuffix.TrimEnd("\")   
-
-$serverArguments = "" | Load-SvrArguments
-$changedServerArguments = "" | Load-SvrArguments
-$currentMaps = "" | Load-Maps
-$newMaps = "" | Load-Maps
-
-$serverName = Get-Servername -arguments $serverArguments
-Write-Host "Server Name: $serverName"
-$mapNames = @{
-    "bes1a"  = "Bespin: Platforms GCW"
-    "bes1r"  = "Bespin: Platforms CW"
-    "bes2a"  = "Bespin: Cloud City GCW"
-    "bes2r"  = "Bespin: Cloud City CW"
-    "end1a"  = "Endor: Bunker"
-    "geo1r"  = "Geonosis: Spire"
-    "hot1i"  = "Hoth: Echo Base"
-    "kam1c"  = "Kamino: Tipoca City"
-    "kas1c"  = "Kashyyyk: Islands CW"
-    "kas1i"  = "Kashyyyk: Islands GCW"
-    "kas2c"  = "Kashyyyk: Docks CW"
-    "kas2i"  = "Kashyyyk: Docks GCW"
-    "nab1c"  = "Naboo: Plains CW"
-    "nab1i"  = "Naboo: Plains GCW"
-    "nab2a"  = "Naboo: Theed GCW"
-    "nab2c"  = "Naboo: Theed CW"
-    "rhn1i"  = "Rhen Var: Harbor GCW"
-    "rhn1r"  = "Rhen Var: Harbor CW"
-    "rhn2a"  = "Rhen Var: Citadel GCW"
-    "rhn2c"  = "Rhen Var: Citadel CW"
-    "tat1i"  = "Tatooine: Dune Sea GCW"
-    "tat1r"  = "Tatooine: Dune Sea CW"
-    "tat2i"  = "Tatooine: Mos Eisley GCW"
-    "tat2r"  = "Tatooine: Mos Eisley CW"
-    "yav1c"  = "Yavin IV: Temple CW"
-    "yav1i"  = "Yavin IV: Temple GCW"
-    "yav2i"  = "Yavin IV: Arena GCW"
-    "yav2r"  = "Yavin IV: Arena CW"
-    "tat3c"  = "Tatooine: Jabba's Palace CW"
-    "tat3a " = "Tatooine: Jabba's Palace GCW"
-}
-
-Write-Host "Loading additional map translations...   `n"
-foreach ($map in (Get-PropertyValue -Object $configFile.additionalMapTranslations -PropertyName "$($configFile.launchOptions.game)").PSObject.Properties) {
-    $mapNames[$map.Name] = $map.Value
-    Write-Host "** Loaded translation for mapkey $($map.Name): $($mapNames[$map.Name])`r`n"
-}
- 
-
-function Compare-Arguments {
-    param (
-        [Parameter(Mandatory = $true)]
-        [string]$serverArguments,
-
-        [Parameter(Mandatory = $true)]
-        [string]$compareArguments,
-
-        [Parameter(Mandatory = $false)]
-        [string[]]$skipArguments = @()
-    )
-
-    $serverArgs = $serverArguments -split ' /' | Where-Object { $_ }
-    $compareArgs = $compareArguments -split ' /' | Where-Object { $_ }
-
-    $serverArgsHash = @{}
-    $compareArgsHash = @{}
-
-    foreach ($arg in $serverArgs) {
-        $splitArg = $arg -split ' ', 2
-        if ($splitArg[0] -notin $skipArguments) {
-            $serverArgsHash[$splitArg[0]] = $splitArg[1]
+    $script:Pending = $next
+    Write-LauncherLog 'Server configuration changed - it will be applied at the next restart.'
+    if ($sections.Count -gt 0) {
+        $changes = $sections -join "`n"
+        Write-LauncherLog "Changes:`n$changes"
+        Send-LauncherNotification -Template 'configChange' -Value @{
+            serverName = $script:Active.ServerName
+            changes    = $changes
         }
     }
+}
 
-    foreach ($arg in $compareArgs) {
-        $splitArg = $arg -split ' ', 2
-        if ($splitArg[0] -notin $skipArguments) {
-            $compareArgsHash[$splitArg[0]] = $splitArg[1]
-        }
+function Invoke-ServerStart {
+    # Starts the server with the pending configuration and waits for it in phase 'Starting'.
+    $script:Active = $script:Pending
+    $argumentString = Get-LaunchArgumentString -AppId $script:Settings.AppId -ServerArguments $script:Active.Arguments `
+        -MapRotation $script:Active.MapRotation -DefaultArguments $script:Settings.DefaultArguments
+    try {
+        Start-GameServer -SteamExecutable $script:Settings.SteamExecutable -ArgumentString $argumentString
+    }
+    catch {
+        Write-LauncherLog -Level Error "Starting Steam failed: $($_.Exception.Message)"
+    }
+    $script:Phase = 'Starting'
+    $script:StartDeadline = (Get-Date).AddSeconds($script:Settings.StartupTimeoutSeconds)
+}
+
+function Confirm-ServerStarted {
+    param([System.Diagnostics.Process[]]$Process)
+
+    $script:Phase = 'Running'
+    Write-LauncherLog "Server '$($script:Active.ServerName)' is running (PID $(@($Process | ForEach-Object { $_.Id }) -join ', '))."
+    if ($script:Incident) {
+        Send-LauncherNotification -Template 'serverRecovered' -Value @{ serverName = $script:Active.ServerName }
+    }
+    $script:Incident = $false
+    $script:FailedAttempts = 0
+    $script:RecoveryFailedNotified = $false
+}
+
+function Initialize-RestartSchedule {
+    if (-not $script:Settings.AutoRestartEnabled) { return }
+    # +1 minute: never schedule the restart we have just executed again.
+    $script:RestartAt = Get-NextRestartTime -RestartTime $script:Settings.RestartTime -After ((Get-Date).AddMinutes(1))
+    $script:Announced.Clear()
+    Write-LauncherLog "Next scheduled restart: $($script:RestartAt.ToString('yyyy-MM-dd HH:mm'))."
+}
+
+function Invoke-ScheduledRestart {
+    param([System.Diagnostics.Process[]]$Process, [datetime]$Now)
+
+    if (-not $script:Settings.AutoRestartEnabled) { return }
+
+    if ($Now -ge $script:RestartAt) {
+        Write-LauncherLog 'Reached scheduled restart time. Restarting server.'
+        Send-LauncherNotification -Template 'serverRestartingNow' -Value @{ serverName = $script:Active.ServerName }
+        Stop-GameServer -Process $Process -TimeoutSeconds $script:Settings.StopTimeoutSeconds
+        Start-Sleep -Seconds 5
+        Invoke-ServerStart
+        Initialize-RestartSchedule
+        return
     }
 
-    $changes = @()
+    $minutesLeft = [int][math]::Ceiling(($script:RestartAt - $Now).TotalMinutes)
+    $due = @(Get-DueRestartAnnouncement -MinutesLeft $minutesLeft -Threshold $script:Settings.AnnounceMinutesBefore -AlreadyAnnounced $script:Announced.ToArray())
+    if ($due.Count -gt 0) {
+        foreach ($minute in $due) { $script:Announced.Add($minute) }
+        Write-LauncherLog "Scheduled restart in $minutesLeft minutes."
+        Send-LauncherNotification -Template 'serverRestart' -Value @{
+            serverName         = $script:Active.ServerName
+            minutesTillRestart = $minutesLeft
+            restartTime        = $script:RestartAt.ToString('HH:mm')
+            timeZone           = $script:Settings.TimeZone
+        }
+    }
+}
 
-    foreach ($key in $serverArgsHash.Keys) {
-        if ($compareArgsHash.ContainsKey($key)) {
-            if ($serverArgsHash[$key] -ne $compareArgsHash[$key]) {
-                $changes += New-Object PSObject -Property @{
-                    Argument     = "/$key"
-                    ServerValue  = $serverArgsHash[$key]
-                    CompareValue = $compareArgsHash[$key]
-                    Status       = "Modified"
+function Invoke-MonitorCycle {
+    $now = Get-Date
+    if (($now - $script:LastConfigCheck).TotalSeconds -ge $script:Settings.ConfigCheckIntervalSeconds) {
+        $script:LastConfigCheck = $now
+        Sync-PendingConfiguration
+    }
+
+    $process = @(Get-GameServerProcess -Executable $script:Settings.Executable -GameFolderSuffix $script:Settings.GameFolderSuffix)
+    $isRunning = $process.Count -gt 0
+
+    switch ($script:Phase) {
+        'Running' {
+            if ($isRunning) {
+                Write-LauncherLog -Level Debug 'Server is running.'
+                Invoke-ScheduledRestart -Process $process -Now $now
+            }
+            else {
+                $script:Incident = $true
+                Write-LauncherLog -Level Warning "Server '$($script:Active.ServerName)' is not running anymore (crash). Recovering in $($script:Settings.RecoverAfterSeconds) seconds."
+                Send-LauncherNotification -Template 'serverCrash' -Value @{
+                    serverName     = $script:Active.ServerName
+                    recoverSeconds = $script:Settings.RecoverAfterSeconds
                 }
+                $script:Phase = 'WaitingToStart'
+                $script:NextStartAt = $now.AddSeconds($script:Settings.RecoverAfterSeconds)
             }
         }
-        else {
-            $changes += New-Object PSObject -Property @{
-                Argument     = "/$key"
-                ServerValue  = $serverArgsHash[$key]
-                CompareValue = $null
-                Status       = "Removed"
+        'Starting' {
+            if ($isRunning) {
+                Confirm-ServerStarted -Process $process
+            }
+            elseif ($now -ge $script:StartDeadline) {
+                $script:Incident = $true
+                $script:FailedAttempts++
+                $delay = Get-RecoveryDelay -Attempt $script:FailedAttempts -BaseSeconds $script:Settings.RecoverAfterSeconds -MaxSeconds $script:Settings.MaxRecoverDelaySeconds
+                Write-LauncherLog -Level Warning "Server did not start within $($script:Settings.StartupTimeoutSeconds) seconds (failed attempt $($script:FailedAttempts)). Retrying in $delay seconds."
+                if ($script:FailedAttempts -ge $script:Settings.NotifyRecoveryFailedAfterAttempts -and -not $script:RecoveryFailedNotified) {
+                    $script:RecoveryFailedNotified = $true
+                    Send-LauncherNotification -Template 'serverRecoveryFailed' -Value @{
+                        serverName = $script:Active.ServerName
+                        attempts   = $script:FailedAttempts
+                    }
+                }
+                $script:Phase = 'WaitingToStart'
+                $script:NextStartAt = $now.AddSeconds($delay)
+            }
+        }
+        'WaitingToStart' {
+            if ($isRunning) {
+                Confirm-ServerStarted -Process $process
+            }
+            elseif ($now -ge $script:NextStartAt) {
+                Invoke-ServerStart
             }
         }
     }
 
-    foreach ($key in $compareArgsHash.Keys) {
-        if (!$serverArgsHash.ContainsKey($key)) {
-            $changes += New-Object PSObject -Property @{
-                Argument     = "/$key"
-                ServerValue  = $null
-                CompareValue = $compareArgsHash[$key]
-                Status       = "Added"
-            }
-        }
+    # A restart time that passed while the server was down is skipped - it is starting anyway.
+    if ($script:Phase -ne 'Running' -and $script:Settings.AutoRestartEnabled -and $now -ge $script:RestartAt) {
+        Write-LauncherLog 'Scheduled restart time passed while the server was not running - skipping it.'
+        Initialize-RestartSchedule
     }
-
-    return $changes
 }
 
-function Compare-Maps {
-    param (
-        [Parameter(Mandatory = $true)]
-        [string]$serverMaps,
-
-        [Parameter(Mandatory = $true)]
-        [string]$compareMaps
-    )
-
-    $serverMapList = $serverMaps -split ' ' | Where-Object { $_ }
-    $compareMapList = $compareMaps -split ' ' | Where-Object { $_ }
-
-    $changes = @()
-
-    for ($i = 0; $i -lt $serverMapList.Count; $i += 3) {
-        $mapShortName = $serverMapList[$i]
-        $count = ($serverMaps -split ' ' | Where-Object { $_ -eq $mapShortName }).Count
-        if ($compareMapList -notcontains $mapShortName) {
-            $ticketsA = $serverMapList[$i + 1]
-            $ticketsB = $serverMapList[$i + 2]
-            $mapFullName = $mapNames[$mapShortName]
-            if (!$mapFullName) { $mapFullName = $mapShortName }
-            $changes += New-Object PSObject -Property @{
-                MapName    = $mapFullName
-                Tickets    = "$ticketsA - $ticketsB"
-                OldTickets = "$ticketsA - $ticketsB"
-                Status     = "Removed"
-                Count      = $count
+function Get-SleepDuration {
+    $now = Get-Date
+    $seconds = $script:Settings.CheckIntervalSeconds
+    switch ($script:Phase) {
+        'Starting' { $seconds = [math]::Min($seconds, 5) }
+        'WaitingToStart' { $seconds = [math]::Min($seconds, [math]::Ceiling(($script:NextStartAt - $now).TotalSeconds)) }
+        'Running' {
+            if ($script:Settings.AutoRestartEnabled) {
+                $seconds = [math]::Min($seconds, [math]::Ceiling(($script:RestartAt - $now).TotalSeconds))
             }
         }
     }
+    return [int][math]::Max(1, $seconds)
+}
 
-    for ($i = 0; $i -lt $compareMapList.Count; $i += 3) {
-        $mapShortName = $compareMapList[$i]
-        $count = ($compareMaps -split ' ' | Where-Object { $_ -eq $mapShortName }).Count
-        if ($serverMapList -notcontains $mapShortName) {
-            $ticketsA = $compareMapList[$i + 1]
-            $ticketsB = $compareMapList[$i + 2]
-            $mapFullName = $mapNames[$mapShortName]
-            if (!$mapFullName) { $mapFullName = $mapShortName }
-            $changes += New-Object PSObject -Property @{
-                MapName    = $mapFullName
-                Tickets    = "$ticketsA - $ticketsB"
-                OldTickets = $null
-                Status     = "Added"
-                Count      = $count
-            }
-        }
+#endregion
+
+#region Main
+
+$exitCode = 0
+$mutex = $null
+$hasMutex = $false
+
+try {
+    # Logging into the default directory until the configuration is known.
+    if (-not $LogDirectory) { Initialize-LauncherLog -Directory (Join-Path -Path $ConfigDirectory -ChildPath 'logs') }
+    else { Initialize-LauncherLog -Directory (Resolve-LogDirectory $LogDirectory) }
+
+    try {
+        $mutex = New-Object -TypeName System.Threading.Mutex -ArgumentList $false, (Get-LauncherMutexName -Directory $ConfigDirectory)
+        try { $hasMutex = $mutex.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $hasMutex = $true }
+    }
+    catch [System.UnauthorizedAccessException] {
+        $hasMutex = $false
+    }
+    if (-not $hasMutex) {
+        Write-LauncherLog -Level Warning "Another launcher instance is already running for '$ConfigDirectory'. Exiting."
+        return
     }
 
-    return $changes
-}
+    $config = Import-LauncherConfig -Path $script:Paths.LauncherConfig
+    $script:Settings = ConvertTo-LauncherSetting -Config $config
+    if (-not $LogDirectory) {
+        Initialize-LauncherLog -Directory (Resolve-LogDirectory $script:Settings.LogDirectory) -RetentionDays $script:Settings.LogRetentionDays
+    }
 
-# Arguments
-$serverParams = "-silent -applaunch $($appID) $($serverArguments) $($currentMaps)"
-Write-Host "Launching steam app  $($appID) with parameters: $serverParams $($currentMaps)"
-Start-Process -FilePath $serverExe  -ArgumentList $serverParams
-Write-Host "Waiting 1 Minute for server to start..."
-Start-Sleep -s 60
-Write-Host "Server should be started now. Starting monitoring loop."
-$lastSent = $null
-$autoStartString =  "$($configFile.launchOptions.autoRestart.restartTime)".Split(":")
-$restartAtHour = [int]::Parse($autoStartString[0])
-$restartAtMinutes = [int]::Parse($autoStartString[1])
-$CurrentTime = (date)
-$restartDate = Get-Date -Year $CurrentTime.Year `
-    -Month $CurrentTime.Month `
-    -Day $CurrentTime.Day `
-    -Hour $restartAtHour `
-    -Minute $restartAtMinutes `
-    -Second 0
-Write-Host "Set restart date to $($restartDate)"
+    Write-LauncherLog '================ SWBF Classic Server Launcher ================'
+    Write-LauncherLog "Directory:      $ConfigDirectory"
+    Write-LauncherLog "PowerShell:     $($PSVersionTable.PSVersion) ($([Environment]::UserName), interactive: $([Environment]::UserInteractive))"
+    Write-LauncherLog "Game:           $($script:Settings.Game) (app $($script:Settings.AppId), $($script:Settings.GameFolderSuffix)\$($script:Settings.Executable))"
+    Write-LauncherLog "Steam:          $($script:Settings.SteamExecutable)"
+    Write-LauncherLog "Discord:        $(if ($script:Settings.DiscordEnabled) { "enabled ($($script:Settings.WebhookUrl))" } else { 'disabled' })"
+    Write-LauncherLog "Auto restart:   $(if ($script:Settings.AutoRestartEnabled) { "daily at $($script:Settings.RestartTime) $($script:Settings.TimeZone)" } else { 'disabled' })"
 
-if ( $restartDate -lt $CurrentTime) {
-    $restartDate = $restartDate.AddDays(1);
-    Write-Host "Set new restart date to $($restartDate)"
-}
+    if (-not (Test-Path -LiteralPath $script:Settings.SteamExecutable -PathType Leaf)) {
+        throw "Steam was not found at '$($script:Settings.SteamExecutable)'. Check steamFolder in launcher.config.json."
+    }
 
-$doRecover = $false
-$lastServerConfigRefresh = Get-Date
-	
-while ($true) {
-    
-    $changeLog = $null
-    
-    $currentDate = Get-Date
+    # Windows PowerShell 5.1 does not enable TLS 1.2 by default; Discord requires it.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $timeDifference = ($currentDate - $lastServerConfigRefresh).TotalMinutes
- 
-   
-    
-    if ($timeDifference -ge 1) {
-        
-        Write-Host "Server config is older than 5 Minutes. Reloading..."
-        $lastServerConfigRefresh = Get-Date
+    $script:Pending = Read-ServerConfiguration
+    $script:Active = $script:Pending
+    $script:LastConfigError = $null
+    $script:LastConfigCheck = Get-Date
+    $script:Incident = $false
+    $script:FailedAttempts = 0
+    $script:RecoveryFailedNotified = $false
+    $script:Announced = New-Object -TypeName System.Collections.Generic.List[int]
+    $script:RestartAt = [datetime]::MaxValue
+    $script:NextStartAt = Get-Date
+    $script:StartDeadline = Get-Date
+    Initialize-RestartSchedule
 
-        $changedServerArguments = "" | Load-SvrArguments
-        $newMaps = "" | Load-Maps
-        # Usage
-        $mapChanges = Compare-Maps -serverMaps $newMaps  -compareMaps $currentMaps
-        $changedMaps = $mapChanges
-
-        # Usage
-        $changes = Compare-Arguments -serverArguments $changedServerArguments -compareArguments  $serverArguments -skipArguments $skipArguments
-        $changedArguments = $changes 
-    
-        
-
-        $serverArgumentsTranslation = @{
-            "/randomize"    = "Random Order"
-            "/noteamdamage" = "No Team Damage"
-            "/tps"          = "Ticks per second"
-            "/noaim"        = "No AIM Assist"
-            "/gamename"     = "Server Name"
-            "/playerlimit"  = "Max Players"
-            "/netplayers"   = "Max Player Connected"
-            "/playercount"  = "Min Players to start map"
-            "/difficulty"   = "Difficulty"
-            "/throttle"     = "Throttle"
-            "/spawn"        = "Spawn Protection (Seconds)"
-            "/bots"         = "Bots per Team"
-        }
-
-        foreach ($change in $changedArguments) {
-            $argumentName = $serverArgumentsTranslation[$change.Argument]
-            if (!$argumentName) { continue }
-            $serverValue = $change.ServerValue
-   
-            $realStatus = $change.Status
-
-            if (!$serverValue) {
-                $realStatus = "changed"
-            }
-
-
-            if ($change.Status -eq "Removed" -and !$serverValue) { $serverValue = "no" }
-            if ($change.Status -ne "Removed" -and !$serverValue) { $serverValue = "yes" }
-
-            if ($configFile.launchOptions.discord.changeDetection.arguments) {
-                
-                $changeLog += "- **$argumentName** was $($realStatus.ToUpper()) to __$($serverValue)__`n"
-            }
-        }
-        $addedMaps = $null
-        $removedMaps = $null
-        $modifiedMaps = $null
-
-        foreach ($change in $changedMaps) {
-    
-            $mapName = $change.MapName
-            $tickets = $change.Tickets
-            $status = $change.Status
-
-            if ($status -eq "Added") {
-                $addedMaps += "- $mapName ($tickets)`n"
-            }
-            elseif ($status -eq "Removed") {
-                $removedMaps += "- $mapName ($tickets)`n"
-            }
-            elseif ($status -eq "Modified") {
-                $modifiedMaps += "- $mapName ($tickets) ~~($($change.OldTickets))~~`n"
-            }
-
-
-        }
-
-        if ($addedMaps -and $configFile.launchOptions.discord.changeDetection.maps) {
-            $changeLog += "The following maps were added: `n$addedMaps(Appears now $($change.Count) times in the rotation)`n"
-        }
-
-        if ($removedMaps -and $configFile.launchOptions.discord.changeDetection.maps) {
-            $changeLog += "The following maps were removed: `n$removedMaps(Remains now $($change.Count) times in the rotation)`n"
-        }
-
-        if ($modifiedMaps -and $configFile.launchOptions.discord.changeDetection.maps) {
-            $changeLog += "The following maps were modified: `n$modifiedMaps(Remains now $($change.Count) times in the rotation)`n"
-        }   
-
-        if ($changeLog) {
-            $serverArguments = $changedServerArguments
-            $currentMaps = $newMaps
-            $serverParams = "-silent -applaunch $($appID) $($serverArguments) $($currentMaps)"
-            $serverName = Get-Servername -arguments $serverArguments
-
-            $message = $textTemplates.configChange -replace "{serverName}", $serverName -replace "{changes}", $changeLog	
-            Send-DiscordMessage -message $message
-        }
-        else {
-            Write-Host "No changes found"
-        } 
-
-
+    $existing = @(Get-GameServerProcess -Executable $script:Settings.Executable -GameFolderSuffix $script:Settings.GameFolderSuffix)
+    if ($existing.Count -gt 0) {
+        # e.g. the launcher itself was restarted - keep the server running.
+        Write-LauncherLog "Server is already running (PID $(@($existing | ForEach-Object { $_.Id }) -join ', ')) - monitoring it."
+        $script:Phase = 'Running'
     }
     else {
-        Write-Host "Server config up to date."
+        Invoke-ServerStart
     }
 
-    Write-Host "[$(Get-Date)]Checking if $($gameFolderSuffix)\$($executable) is running for over 24 Hours..."
-    $swbfProcess = Get-Process | Where-Object { $_.Path -like "*$($gameFolderSuffix)\$($executable)*" }
-    if ($null -eq $swbfProcess) {
-        Write-Host "[$(Get-Date)]SWBF Not Running"
-		 
-        if ($true -eq $doRecover) {
-            Start-Process -FilePath $serverExe  -ArgumentList $serverParams
-            $message = $textTemplates.serverRecovered -replace "{serverName}", $serverName
-
-            if ($configFile.launchOptions.discord.announcements.serverCrash -eq $true) {
-                Send-DiscordMessage -message $message
-            }
-            
-
-            $doRecover = $false
+    Write-LauncherLog 'Monitoring started.'
+    while ($true) {
+        try {
+            Invoke-MonitorCycle
         }
-        else {
-            $doRecover = $true
-              
-            $message = $textTemplates.serverCrash -replace "{serverName}", $serverName -replace "{recoverSeconds}", $configFile.launchOptions.recoverAfterSeconds
-            if ($configFile.launchOptions.discord.announcements.serverCrash -eq $true) {
-                Send-DiscordMessage -message $message
-            }
-
+        catch {
+            Write-LauncherLog -Level Error "Unexpected error in monitoring cycle: $($_.Exception.Message) $($_.ScriptStackTrace)"
         }
-        
-        Start-Sleep -s $configFile.launchOptions.recoverAfterSeconds
-
-        continue
+        Start-Sleep -Seconds (Get-SleepDuration)
     }
-     
-
-
-    $ts = New-TimeSpan -Start (Get-Date) -End  $restartDate
-
-    $totalMinutes = [math]::Round($ts.TotalMinutes );
-
-    Write-Host "[$(Get-Date)]Will restart in  $($totalMinutes) minutes"
-
-    if ($null -eq $lastSent) {
-        Write-Host "[$(Get-Date)] Last sent is null"
-    }
-     
-    if ($totalMinutes -lt 60) {
-        $doSend = $false
-
-        Write-Host "[$(Get-Date)] Total Minutes is under 60"
-
-        if ($null -eq $lastSent) {
-            $doSend = $true
-
-        }
-        else {
-
-            $tt = New-TimeSpan -Start $lastSent -End (Get-Date)
-
-            if ($totalMinutes -gt 30 -and $tt.TotalMinutes -gt 14) {
-                $doSend = $true
-            }
-            elseif ($totalMinutes -lt 20 -and $tt.TotalMinutes -gt 5) {
-                $doSend = $true
-            }
-            elseif ($totalMinutes -lt 2 -and $totalMinutes -gt 0 -and $tt.TotalMinutes -gt 1 ) {
-                $doSend = $true
-            } 
-
-        }
-
-        
-
-        if ($doSend -and $configFile.launchOptions.autoRestart.enabled -eq $true) {
-            Write-Host "[$(Get-Date)] Informing users..."
-            $exactHours = "$($restartAtHour)"
-            $exactMin = "$($restartAtMinutes)"
-            
-            if ($restartAtHour -lt 10) {
-                $exactHours = "0$($restartAtHour)"
-            }
-
-            
-            if ($restartAtMinutes -lt 10) {
-                $exactMin = "0$($restartAtMinutes)"
-            }
-
-            $message = $textTemplates.serverRestart -replace "{serverName}", $serverName -replace "{minutesTillRestart}", $totalMinutes -replace "{restartTime}", "$($exactHours):$($exactMin)" -replace "{timeZone}", $configFile.launchOptions.autoRestart.timeZone
-            
-            if ($configFile.launchOptions.discord.announcements.serverRestart -eq $true) {
-                Send-DiscordMessage -message $message
-            }
-
-            $lastSent = (Get-Date)
-			
-            Write-Host "[$(Get-Date)] Users informed"
-
-        }
-
-
-    }
-
-
-
-    if ($totalMinutes -lt 1 -and $configFile.launchOptions.autoRestart.enabled -eq $true) {
-        $message = $textTemplates.serverRestartingNow -replace "{serverName}", $serverName
-        
-        if ($configFile.launchOptions.discord.announcements.serverRestart -eq $true) {
-            Send-DiscordMessage -message $message
-        }
-            
-        Write-Host "[$(Get-Date)] Reached auto restart time. Stopping"
-        Stop-Process -InputObject $swbfProcess -Force		
-        Start-Sleep -s 5
-        Start-Process -FilePath $serverExe  -ArgumentList $serverParams
-		
-        Write-Host "[$(Get-Date)] $($gameFolderSuffix)\$($executable) has been stopped."
-        $restartDate = [DateTime]::Today.AddDays(1).AddHours($restartAtHour).AddMinutes($restartAtMinutes);
-
-    }
-    else {
-        Write-Host "[$(Get-Date)] $($gameFolderSuffix)\$($executable) is running - no actions required so far."
-    }
-
-    Write-Host "[$(Get-Date)] Check Complete! Checking again in 60 Seconds"
-    Start-Sleep -s 60
 }
+catch {
+    Write-LauncherLog -Level Error $_.Exception.Message
+    $exitCode = 1
+}
+finally {
+    if ($hasMutex) {
+        Write-LauncherLog 'Launcher stopped.'
+        try { $mutex.ReleaseMutex() } catch { Write-Verbose -Message 'Mutex already released.' }
+    }
+    if ($null -ne $mutex) { $mutex.Dispose() }
+}
+
+exit $exitCode
+
+#endregion
