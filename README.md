@@ -591,14 +591,15 @@ If you're not into programming I'm more than happy with a small paypal donation.
 | `src/launcher.ps1` | The monitoring loop |
 | `src/installOrUpdate.ps1` | Installer, config update, service registration |
 | `tests/` | Pester 5 tests |
-| `.scripts/` | Release tooling used by the GitHub workflows |
+| `.scripts/` | Test runner and release tooling used by the GitHub workflows |
 
 Run the checks locally (PowerShell 7 or 5.1):
 
 ```powershell
-Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -SkipPublisherCheck
+# Installs Pester 5.5+ for the current user if needed, runs all tests, exit code 1 on failure
+./.scripts/invokeTests.ps1
+
 Install-Module PSScriptAnalyzer -Scope CurrentUser
-Invoke-Pester ./tests
 Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 ```
 
