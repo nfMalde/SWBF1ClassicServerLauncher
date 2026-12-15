@@ -603,12 +603,21 @@ Install-Module PSScriptAnalyzer -Scope CurrentUser
 Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 ```
 
-**CI:** every pull request runs PSScriptAnalyzer and the Pester tests on PowerShell 7 and Windows PowerShell 5.1.
+**CI:** every pull request and every push to `main` runs PSScriptAnalyzer and the Pester tests on PowerShell 7 and
+Windows PowerShell 5.1.
 
-**Releases:** the version comes from the topmost `### vX.Y.Z` heading in `CHANGELOG.md`. When a pull request is merged
-into `main`, the tests run again and - if that version has no tag yet - a GitHub release `vX.Y.Z` is created with the zip
-package and the changelog section as release notes. To release a new version, add a new section on top of `CHANGELOG.md`
-in your pull request. Without a new section nothing is released.
+**Releases** are always started by hand and need the maintainer's approval. Merging a pull request never publishes
+anything.
+
+1. Add a `### vX.Y.Z` section with the changes on top of `CHANGELOG.md` and merge it into `main`.
+2. *Actions → Release → Run workflow*: choose the bump (`patch`, `minor`, `major` - counted from the last release tag),
+   or enter an explicit version, optionally as a prerelease (`-beta.<run>`).
+3. The **Prepare** job runs the tests, computes the version, refuses it if the tag already exists or `CHANGELOG.md` has no
+   section for it, and builds the zip without publishing it. The run summary shows the version, the release notes and
+   the file list; the zip can be downloaded from the run's artifacts.
+4. The **Publish** job waits for approval on the `release` environment (*Settings → Environments → release → required
+   reviewers*). After the approval it builds the zip again from the same commit and creates the tag and the GitHub
+   release.
 
 ---
 

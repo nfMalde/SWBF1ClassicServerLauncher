@@ -35,7 +35,7 @@
 
 **Development**
 * Pester tests and PSScriptAnalyzer run on every pull request (PowerShell 7 and Windows PowerShell 5.1).
-* Releases are created from the topmost version in `CHANGELOG.md` after the tests passed.
+* Releases are started by hand (Actions → Release) and published only after approval: the version is bumped from the last tag, it needs a section in `CHANGELOG.md`, the tests must pass and the package can be reviewed before it is published.
 
 ### v1.0.3
 * Fixed installOrUpdate.ps1 for not updating the config correctly.
